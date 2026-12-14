@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>漢字限定一対一会話</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Hiragino Mincho ProN", "Yu Mincho", serif;
+      background-color: #1a1a1a;
+      color: #f0f0f0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background-color: #111;
+      padding: 15px 20px;
+      border-bottom: 1px solid #333;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      letter-spacing: 0.2em;
+    }
+    #status {
+      font-size: 0.9rem;
+      padding: 4px 10px;
+      border-radius: 4px;
+      background: #333;
+    }
+    .status-waiting { color: #ffca28; }
+    .status-matched { color: #4caf50; }
+    .status-ended { color: #f44336; }
+
+    #chatContainer {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .message {
+      max-width: 75%;
+      padding: 12px 16px;
+      border-radius: 8px;
+      font-size: 1.3rem;
+      letter-spacing: 0.1em;
+      line-height: 1.4;
+      word-break: break-all;
+    }
+    .my-message {
+      align-self: flex-end;
+      background-color: #2c3e50;
+      border: 1px solid #4a6b82;
+    }
+    .partner-message {
+      align-self: flex-start;
+      background-color: #2a2a2a;
+      border: 1px solid #444;
+    }
+    .system-message {
+      align-self: center;
+      font-size: 0.95rem;
+      color: #aaa;
+      background: #222;
+      padding: 6px 16px;
+      border-radius: 20px;
+    }
+
+    #errorMsg {
+      color: #ff5252;
+      font-size: 0.85rem;
+      text-align: center;
+      height: 20px;
+      margin-bottom: 4px;
+    }
+
+    footer {
+      background-color: #111;
+      padding: 12px 20px 20px;
+      border-top: 1px solid #333;
+    }
+    .controls {
+      display: flex;
+      gap: 10px;
+      max-width: 800px;
+      margin: 0 auto;
+    }
+    input[type="text"] {
+      flex: 1;
+      padding: 12px;
+      font-size: 1.2rem;
+      font-family: inherit;
+      background: #222;
+      border: 1px solid #444;
+      color: #fff;
+      border-radius: 4px;
+    }
+    input[type="text"]:disabled {
+      opacity: 0.5;
+    }
+    button {
+      padding: 12px 18px;
+      font-size: 1rem;
+      font-family: inherit;
+      font-weight: bold;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    #sendBtn {
+      background-color: #d32f2f;
+      color: white;
+    }
+    #sendBtn:disabled {
+      background-color: #555;
+      cursor: not-allowed;
+    }
+    #nextBtn {
+      background-color: #444;
+      color: #fff;
+    }
+    #nextBtn:hover {
+      background-color: #666;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>漢字限定会話</h1>
+    <div id="status" class="status-waiting">接続中...</div>
+  </header>
+
+  <div id="chatContainer"></div>
+
+  <footer>
+    <div id="errorMsg"></div>
+    <div class="controls">
+      <button id="nextBtn" title="次相手探">次探</button>
+      <input type="text" id="messageInput" placeholder="漢字及！？入力..." disabled />
+      <button id="sendBtn" disabled>送信</button>
+    </div>
+  </footer>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+    import {
+      getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc,
+      onSnapshot, query, where, limit, getDocs, orderBy, serverTimestamp, runTransaction
+    } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyBWCvAjJq0WbYhVERxNuk8_zIVr9_NcojU",
+      authDomain: "kanjing-8c21e.firebaseapp.com",
+      projectId: "kanjing-8c21e",
+      storageBucket: "kanjing-8c21e.firebasestorage.app",
+      messagingSenderId: "1038791639380",
+      appId: "1:1038791639380:web:d54e0b08a9ea59a378c8c1",
+      measurementId: "G-5Q4DRDCMNV"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+
+    const statusEl = document.getElementById("status");
+    const chatContainer = document.getElementById("chatContainer");
+    const messageInput = document.getElementById("messageInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const nextBtn = document.getElementById("nextBtn");
+    const errorMsg = document.getElementById("errorMsg");
+
+    let currentUser = null;
+    let currentRoomId = null;
+    let unsubscribeRoom = null;
+    let unsubscribeMessages = null;
+    let unsubscribeQueue = null;
+
+    // 漢字＋感嘆符・疑問符のみ許可
+    const KANJI_ONLY_REGEX = /^[\p{Script=Han}々〆〇ヶ！!？?]+$/u;
+
+    function isValidKanjiText(text) {
+      return KANJI_ONLY_REGEX.test(text);
+    }
+
+    function addSystemMessage(text) {
+      const div = document.createElement("div");
+      div.className = "system-message";
+      div.textContent = text;
+      chatContainer.appendChild(div);
+      chatContainer.scrollTop = chatContainer.scrollHeight;
+    }
+
+    function addChatMessage(text, isMine) {
+      const div = document.createElement("div");
+      div.className = `message ${isMine ? "my-message" : "partner-message"}`;
+      div.textContent = text;
+      chatContainer.appendChild(div);
+      chatContainer.scrollTop = chatContainer.scrollHeight;
+    }
+
+    function setChatEnabled(enabled) {
+      messageInput.disabled = !enabled;
+      sendBtn.disabled = !enabled;
+      if (enabled) messageInput.focus();
+    }
+
+    async function cleanupState() {
+      if (unsubscribeRoom) { unsubscribeRoom(); unsubscribeRoom = null; }
+      if (unsubscribeMessages) { unsubscribeMessages(); unsubscribeMessages = null; }
+      if (unsubscribeQueue) { unsubscribeQueue(); unsubscribeQueue = null; }
+
+      if (currentUser) {
+        await deleteDoc(doc(db, "waiting_queue", currentUser.uid)).catch(() => {});
+      }
+
+      if (currentRoomId) {
+        await updateDoc(doc(db, "rooms", currentRoomId), { status: "ended" }).catch(() => {});
+        currentRoomId = null;
+      }
+    }
+
+    async function startMatching() {
+      errorMsg.textContent = "";
+      try {
+        await cleanupState();
+        chatContainer.innerHTML = "";
+        setChatEnabled(false);
+        statusEl.textContent = "相手探索中...";
+        statusEl.className = "status-waiting";
+        addSystemMessage("相手探索中！少々待機願！");
+
+        const queueRef = collection(db, "waiting_queue");
+        const q = query(queueRef, limit(5));
+        const snapshot = await getDocs(q);
+
+        let partnerDoc = null;
+        snapshot.forEach((docSnap) => {
+          if (docSnap.id !== currentUser.uid && !partnerDoc) {
+            partnerDoc = docSnap;
+          }
+        });
+
+        if (partnerDoc) {
+          try {
+            const roomRef = doc(collection(db, "rooms"));
+            await runTransaction(db, async (transaction) => {
+              const freshPartner = await transaction.get(partnerDoc.ref);
+              if (!freshPartner.exists()) {
+                throw new Error("PARTNER_TAKEN");
+              }
+              transaction.delete(partnerDoc.ref);
+              transaction.set(roomRef, {
+                users: [currentUser.uid, partnerDoc.id],
+                status: "active",
+                createdAt: serverTimestamp()
+              });
+            });
+            enterRoom(roomRef.id);
+          } catch (e) {
+            if (e.message === "PARTNER_TAKEN") {
+              startMatching();
+            } else {
+              throw e;
+            }
+          }
+        } else {
+          const myQueueRef = doc(db, "waiting_queue", currentUser.uid);
+          await setDoc(myQueueRef, {
+            uid: currentUser.uid,
+            createdAt: serverTimestamp()
+          });
+
+          const roomsQuery = query(
+            collection(db, "rooms"),
+            where("users", "array-contains", currentUser.uid),
+            where("status", "==", "active")
+          );
+
+          unsubscribeQueue = onSnapshot(
+            roomsQuery,
+            (roomSnap) => {
+              roomSnap.forEach((docSnap) => {
+                if (!currentRoomId) {
+                  if (unsubscribeQueue) { unsubscribeQueue(); unsubscribeQueue = null; }
+                  deleteDoc(myQueueRef).catch(() => {});
+                  enterRoom(docSnap.id);
+                }
+              });
+            },
+            (err) => {
+              console.error("ルーム監視エラー:", err);
+              errorMsg.textContent = `監視エラー: ${err.code || err.message}`;
+            }
+          );
+        }
+      } catch (error) {
+        console.error("マッチング処理エラー:", error);
+        statusEl.textContent = "通信エラー";
+        statusEl.className = "status-ended";
+        errorMsg.textContent = `エラー: ${error.code || error.message}`;
+      }
+    }
+
+    function enterRoom(roomId) {
+      currentRoomId = roomId;
+      chatContainer.innerHTML = "";
+      statusEl.textContent = "会話中";
+      statusEl.className = "status-matched";
+      addSystemMessage("接続完了！漢字限定会話開始！");
+      setChatEnabled(true);
+
+      unsubscribeRoom = onSnapshot(doc(db, "rooms", roomId), (docSnap) => {
+        if (!docSnap.exists() || docSnap.data().status === "ended") {
+          statusEl.textContent = "切断済";
+          statusEl.className = "status-ended";
+          addSystemMessage("相手退出！次探押下願！");
+          setChatEnabled(false);
+          currentRoomId = null;
+        }
+      });
+
+      const msgsQuery = query(
+        collection(db, "rooms", roomId, "messages"),
+        orderBy("createdAt", "asc")
+      );
+
+      unsubscribeMessages = onSnapshot(msgsQuery, (snapshot) => {
+        snapshot.docChanges().forEach((change) => {
+          if (change.type === "added") {
+            const data = change.doc.data();
+            addChatMessage(data.text, data.sender === currentUser.uid);
+          }
+        });
+      });
+    }
+
+    async function sendMessage() {
+      const text = messageInput.value.trim();
+      errorMsg.textContent = "";
+
+      if (!text || !currentRoomId) return;
+
+      if (!isValidKanjiText(text)) {
+        errorMsg.textContent = "警告：使用可能文字【漢字・！・？】限定！";
+        return;
+      }
+
+      messageInput.value = "";
+      try {
+        await addDoc(collection(db, "rooms", currentRoomId, "messages"), {
+          text: text,
+          sender: currentUser.uid,
+          createdAt: serverTimestamp()
+        });
+      } catch (e) {
+        console.error("送信エラー:", e);
+        errorMsg.textContent = `送信失敗: ${e.code || e.message}`;
+      }
+    }
+
+    sendBtn.addEventListener("click", sendMessage);
+    messageInput.addEventListener("keypress", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        sendMessage();
+      }
+    });
+    nextBtn.addEventListener("click", startMatching);
+
+    window.addEventListener("beforeunload", () => {
+      if (currentUser) {
+        deleteDoc(doc(db, "waiting_queue", currentUser.uid)).catch(() => {});
+      }
+      if (currentRoomId) {
+        updateDoc(doc(db, "rooms", currentRoomId), { status: "ended" }).catch(() => {});
+      }
+    });
+
+    signInAnonymously(auth)
+      .then((userCredential) => {
+        currentUser = userCredential.user;
+        startMatching();
+      })
+      .catch((error) => {
+        console.error("認証エラー:", error);
+        statusEl.textContent = "認証失敗";
+        statusEl.className = "status-ended";
+        errorMsg.textContent = `認証エラー: ${error.code || error.message}`;
+        addSystemMessage("匿名認証有効化確認願！");
+      });
+  </script>
+</body>
+</html>
